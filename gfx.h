@@ -3,8 +3,7 @@
 //  gfx.h -- 3D 软件光栅渲染引擎（零硬件依赖）
 //
 //  本层不负责屏幕尺寸、像素发送方式或 DMA 调度，只负责把三角形绘制到
-//  uint16_t RGB565 帧缓冲，并由深度缓冲决定遮挡关系。因此可移植到
-//  ESP32-S3 / C3 / RP2040 / PC 等平台；新增平台相关 include 会破坏可移植性。
+//  uint16_t RGB565 帧缓冲，并由深度缓冲决定遮挡关系。
 //
 //  渲染管线：
 //    整件剔除（包围球 vs 视锥；天空盒跳过远裁剪）
@@ -36,7 +35,23 @@
 
 // 2D LOD 卡片资产：每件包含一张 16x16 1-bit 剪影、平均反照率、平均亮度与
 // 真实包围球半径。数据为 const，存放于 flash，不占 RAM。
-#include "card_data.h"
+//
+// 未提供 card_data.h 时（例如仅取用引擎源码），关闭 2D 卡片路径：CARD_COUNT
+// 为 0，所有件始终按完整网格绘制。
+#if defined(__has_include)
+#  if __has_include("card_data.h")
+#    include "card_data.h"
+#  endif
+#endif
+#ifndef CARD_COUNT
+#define CARD_N      16
+#define CARD_DIRS   2
+#define CARD_COUNT  0
+static const uint16_t CARD_MASK[1][CARD_DIRS][CARD_N] = {{{0}}};
+static const uint16_t CARD_RAD[1] = { 0 };
+static const uint8_t  CARD_RGB[1][3] = {{0, 0, 0}};
+static const uint16_t CARD_SH[1] = { 0 };
+#endif
 
 // 剔除优先级：每件 1 字节（0 结构 / 1 普通 / 2 小件），由离线工具烘焙。
 //
@@ -877,14 +892,24 @@ static inline uint16_t blend565(uint16_t dst, uint16_t src, int a) {
 //
 // 定点精度：x 的 16 位小数远细于 float 尾数，像素边界判定不变；深度使用 10 位
 // 小数（见 R3_QF），斜率截断误差乘上屏幕尺度后小于 0.2 个深度 LSB。
+// 户外亚像素屏幕坐标：1/4096 像素（Q12），由 project() 与整数坐标同时给出。
+// 整数坐标经 (int) 截断，大斜率边若用截断端点外推扫描线，首末行会偏离真实
+// 边线几十像素（扁平大物体边缘的水平溢出线）。户外光栅化改用 Q12 坐标计算
+// 真实边线斜率与行首端点；室内路径不读取该值，保持逐位不变。
+#define R3_SUB_SHIFT 12
+#define R3_SUB_ONE   (1 << R3_SUB_SHIFT)
+
 struct Span {
     int   ys, ye;
     int   X0, X1, X2;                    // 按 y 升序排好的屏幕坐标
     int   Y0, Y1, Y2;
+    int   splitY;                        // 短边切换行：y < splitY 用边 0-1，否则边 1-2
+    bool  fastE;                         // 三条边在 32 位内可安全步进
     int32_t slopeL, slopeS1, slopeS2;    // 16.16, 每行增量
     int32_t A4, B4;                      // 深度平面 dq/dx、dq/dy（R3_QF 位小数）
     int64_t C4;                          // 深度平面常数项 q(0,0)*2^F
     int64_t det;                         // 三角形行列式（颜色平面复用）
+    int64_t bxL, bxS1, bxS2;             // 三条边在 y=ys 行中心处的 x（16.16 定点）
 };
 
 // 定点除法统一向零截断（与 C 的 / 语义一致），避免负斜率时产生 1 LSB 偏差。
@@ -1003,27 +1028,20 @@ static R3_AI inline int32_t divPlane(int64_t num, int64_t det, int sh, int32_t l
 // 原平面上，不引入额外误差。误差 < 0.05 LSB。仅在户外启用，室内路径不受影响。
 struct DepthPlane { int32_t A4, B4; int64_t C4; bool ok; };
 static DepthPlane g_triPlane = { 0, 0, 0, false };
-// 顶点屏幕 y 的小数部分（仅户外大斜率三角形使用，见 setTriFracY/spanSetup）：
-// 顶点坐标经 (int) 截断，三角形上下边界可能多算或少算一行。对大斜率面
-// （如天花板 72 LSB/像素），多算的一行按深度平面外推会偏近数十 LSB，
-// 覆盖前方墙面并在墙顶边界形成细线。此处传入真实小数 y 决定首/末扫描行；
-// 室内路径该值恒为 0。
-static float s_triFy[3] = { 0.0f, 0.0f, 0.0f };
+// 户外 Q12 屏幕坐标下的边线斜率：dx/dy（像素/行）转为 16.16 定点，夹取到 ±R3_SCLAMP。
+static R3_AI inline int32_t subEdgeSlope(int32_t dx, int32_t dy) {
+    if (dy <= 0) return 0;
+    const float sf = (float)dx * fastRcp((float)dy) * 65536.0f;
+    const float lim = (float)R3_SCLAMP;
+    if (sf >= lim) return R3_SCLAMP;
+    if (sf <= -lim) return -R3_SCLAMP;
+    return (int32_t)(sf >= 0.0f ? sf + 0.5f : sf - 0.5f);
+}
 
-static R3_HOT inline void setTriFracY(const CVert& a, const CVert& b, const CVert& c) {
-    s_triFy[0] = s_triFy[1] = s_triFy[2] = 0.0f;
-    if (!g_litOutdoor || !g_triPlane.ok) return;
-    // 仅处理深度斜率较大的面（每像素 > 8 LSB）；小斜率面半行误差 < 4 LSB
-    const int32_t lim = 8 << R3_QF;
-    const int32_t A4 = g_triPlane.A4, B4 = g_triPlane.B4;
-    if ((A4 < lim && A4 > -lim) && (B4 < lim && B4 > -lim)) return;
-    const float iza = fastRcp(a.z), izb = fastRcp(b.z), izc = fastRcp(c.z);
-    const float pya = g_cy - a.y * g_focal * iza;
-    const float pyb = g_cy - b.y * g_focal * izb;
-    const float pyc = g_cy - c.y * g_focal * izc;
-    s_triFy[0] = pya - (float)(int)pya;
-    s_triFy[1] = pyb - (float)(int)pyb;
-    s_triFy[2] = pyc - (float)(int)pyc;
+// 边线（上端点 fxA/fyA，Q12）在扫描行 y 的行中心 (y+0.5) 处的 x（16.16 定点）。
+static R3_AI inline int64_t subEdgeBase(int32_t fxA, int32_t fyA, int32_t slope, int y) {
+    const int64_t dy = (int64_t)y * R3_SUB_ONE + (R3_SUB_ONE >> 1) - (int64_t)fyA;
+    return ((int64_t)fxA << (16 - R3_SUB_SHIFT)) + ((slope * dy) >> R3_SUB_SHIFT);
 }
 
 static R3_HOT inline void makeDepthPlane(const CVert& a, const CVert& b, const CVert& c) {
@@ -1065,14 +1083,96 @@ static R3_HOT inline void makeDepthPlane(const CVert& a, const CVert& b, const C
     g_triPlane.ok = true;
 }
 
-static R3_HOT inline bool spanSetup(int X[3], int Y[3], int32_t Q[3], Span& s) {
+// 户外扫描线设置：顶点按真实亚像素 y（Q12）排序，行范围与三条边线均由真实投影
+// 坐标计算，不再经过 (int) 截断。首末行以像素中心 y+0.5 是否落在 [y0, y2) 判定，
+// 边线 x 用真实斜率在扫描行中心求值，因此不会出现截断端点外推造成的横向溢出。
+static R3_HOT inline bool spanSetupOutdoor(int X[3], int Y[3], int32_t Q[3],
+                                           int32_t FX[3], int32_t FY[3], Span& s) {
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < 2 - i; j++) {
+            if (FY[j] > FY[j + 1]) {
+                int t = X[j]; X[j] = X[j + 1]; X[j + 1] = t;
+                t = Y[j]; Y[j] = Y[j + 1]; Y[j + 1] = t;
+                t = Q[j]; Q[j] = Q[j + 1]; Q[j + 1] = t;
+                t = FX[j]; FX[j] = FX[j + 1]; FX[j + 1] = t;
+                t = FY[j]; FY[j] = FY[j + 1]; FY[j + 1] = t;
+            }
+        }
+    }
+    const int32_t fx0 = FX[0], fy0 = FY[0];
+    const int32_t fx1 = FX[1], fy1 = FY[1];
+    const int32_t fx2 = FX[2], fy2 = FY[2];
+    if (fy0 >= fy2) return false;
+    // 亚像素坐标下的退化判定（整数截断后可能共线，但真实三角形仍有面积）。
+    const int64_t detS = ((int64_t)fx1 - fx0) * ((int64_t)fy2 - fy0)
+                       - ((int64_t)fx2 - fx0) * ((int64_t)fy1 - fy0);
+    if (detS == 0) return false;
+
+    // 采样点位于像素中心 (y+0.5)：ys = ceil(y0 - 0.5)，ye 为满足 y+0.5 < y2 的最大行。
+    int ys = (fy0 + (R3_SUB_ONE / 2 - 1)) >> R3_SUB_SHIFT;
+    int ye = (fy2 - (R3_SUB_ONE / 2 + 1)) >> R3_SUB_SHIFT;
+    if (ys < 0) ys = 0;
+    if (ye > SCR_H - 1) ye = SCR_H - 1;
+    if (ys > ye) return false;
+
+    s.ys = ys; s.ye = ye;
+    s.X0 = X[0]; s.X1 = X[1]; s.X2 = X[2];
+    s.Y0 = Y[0]; s.Y1 = Y[1]; s.Y2 = Y[2];
+
+    // 短边切换行：行中心 >= y1 时改用边 1-2；上下水平边分别固定到单侧。
+    if (fy1 == fy0) s.splitY = ys;
+    else if (fy1 == fy2) s.splitY = ye + 1;
+    else s.splitY = (fy1 + (R3_SUB_ONE / 2 - 1)) >> R3_SUB_SHIFT;
+
+    s.slopeL  = subEdgeSlope(fx2 - fx0, fy2 - fy0);
+    s.slopeS1 = (fy1 > fy0) ? subEdgeSlope(fx1 - fx0, fy1 - fy0) : 0;
+    s.slopeS2 = (fy2 > fy1) ? subEdgeSlope(fx2 - fx1, fy2 - fy1) : 0;
+    s.bxL  = subEdgeBase(fx0, fy0, s.slopeL, ys);
+    s.bxS1 = subEdgeBase(fx0, fy0, s.slopeS1, ys);
+    s.bxS2 = subEdgeBase(fx1, fy1, s.slopeS2, ys);
+
+    const int64_t ELIM = 0x7FFF0000ll;
+    const int64_t rows = (int64_t)(ye - ys) + 1;
+    s.fastE = (abs64(s.bxL)  + abs64((int64_t)s.slopeL)  * rows <= ELIM)
+           && (abs64(s.bxS1) + abs64((int64_t)s.slopeS1) * rows <= ELIM)
+           && (abs64(s.bxS2) + abs64((int64_t)s.slopeS2) * rows <= ELIM);
+
+    if (g_triPlane.ok) {          // 户外：直接使用视图空间解析平面
+        // 真实三角形非退化（detS != 0）；整数截断坐标可能塌缩为共线，此时
+        // det0 == 0 仅使 Gouraud 颜色平面退化为常量色，不应丢弃覆盖。
+        s.det = (int64_t)(X[1] - X[0]) * (Y[2] - Y[0])
+              - (int64_t)(X[2] - X[0]) * (Y[1] - Y[0]);
+        s.A4 = g_triPlane.A4;
+        s.B4 = g_triPlane.B4;
+        s.C4 = g_triPlane.C4;
+        return true;
+    }
+
+    // 深度平面回退（g_triPlane 求解失败时）：沿用整数平面算法。
+    const int64_t det = (int64_t)(X[1] - X[0]) * (Y[2] - Y[0])
+                      - (int64_t)(X[2] - X[0]) * (Y[1] - Y[0]);
+    if (det == 0) return false;
+    const int64_t numA = (int64_t)(Q[1] - Q[0]) * (Y[2] - Y[0])
+                       - (int64_t)(Q[2] - Q[0]) * (Y[1] - Y[0]);
+    const int64_t numB = (int64_t)(Q[2] - Q[0]) * (X[1] - X[0])
+                       - (int64_t)(Q[1] - Q[0]) * (X[2] - X[0]);
+    s.det = det;
+    s.A4 = divPlane(numA, det, R3_QF, R3_ALIM);
+    s.B4 = divPlane(numB, det, R3_QF, R3_ALIM);
+    s.C4 = ((int64_t)Q[0] << R3_QF)
+         - idiv64Fast((numA * X[0] + numB * Y[0]) << R3_QF, det);
+    return true;
+}
+
+static R3_HOT inline bool spanSetup(int X[3], int Y[3], int32_t Q[3],
+                                    int32_t FX[3], int32_t FY[3], Span& s) {
+    if (g_litOutdoor) return spanSetupOutdoor(X, Y, Q, FX, FY, s);
     for (int i = 0; i < 2; i++) {
         for (int j = 0; j < 2 - i; j++) {
             if (Y[j] > Y[j + 1]) {
                 int t = X[j]; X[j] = X[j + 1]; X[j + 1] = t;
                 t = Y[j]; Y[j] = Y[j + 1]; Y[j + 1] = t;
                 t = Q[j]; Q[j] = Q[j + 1]; Q[j + 1] = t;
-                float tf = s_triFy[j]; s_triFy[j] = s_triFy[j + 1]; s_triFy[j + 1] = tf;
             }
         }
     }
@@ -1081,25 +1181,46 @@ static R3_HOT inline bool spanSetup(int X[3], int Y[3], int32_t Q[3], Span& s) {
     // 扫描线按半开区间 [Y0, Y2) 取：采样点位于 y+0.5，须严格落在三角形 y 跨度内。
     // 若取到 Y2，该行采样点已位于三角形外，两边按外插继续延伸 0.5 行；
     // 被透视压扁的细长三角形斜率可达数千，0.5 × 数千会在屏幕上形成横贯全宽的细线。
-    // 户外大斜率面使用顶点真实小数 y 修正首末行（见 setTriFracY）：顶点 Y 为截断值，
-    // 首行可能实际位于三角形上方，末行可能实际仍位于三角形内。
     s.ys = Y[0] < 0 ? 0 : Y[0];
     s.ye = Y[2] - 1;
-    if (g_litOutdoor && g_triPlane.ok) {
-        if (s_triFy[0] > 0.5f) s.ys++;   // 顶点截断后首行可能已落在三角形上方
-        if (s_triFy[2] > 0.5f) s.ye++;   // 末行同理：真实底边位于截断顶点下方，该行仍属于三角形内部
-    }
     if (s.ye > SCR_H - 1) s.ye = SCR_H - 1;
     if (s.ys > s.ye) return false;
 
     s.X0 = X[0]; s.X1 = X[1]; s.X2 = X[2];
     s.Y0 = Y[0]; s.Y1 = Y[1]; s.Y2 = Y[2];
+    s.splitY = Y[1];
 
     // 64 位中间量：|X2-X0| 可达 40000（project 夹在 ±20000），左移 16 位会超出
     // int32，交由 slopeDiv() 的 32 位快路径与夹取处理。
     s.slopeL  = slopeDiv(X[2] - X[0], Y[2] - Y[0]);
     s.slopeS1 = (Y[1] > Y[0]) ? slopeDiv(X[1] - X[0], Y[1] - Y[0]) : 0;
     s.slopeS2 = (Y[2] > Y[1]) ? slopeDiv(X[2] - X[1], Y[2] - Y[1]) : 0;
+
+    // 三条边在首扫描行（y = ys 的行中心）处的 x：与逐行递推
+    //   x(y) = X*65536 + edgeConst(slope) + (y - Y)*slope
+    // 逐位一致，仅把锚点统一移到 ys，光栅循环每行只剩加法。
+    const int32_t sL = s.slopeL, sS1 = s.slopeS1, sS2 = s.slopeS2;
+    const int64_t x0b  = (int64_t)X[0] * 65536 + edgeConst(sL);
+    const int64_t xr1b = (int64_t)X[0] * 65536 + edgeConst(sS1);
+    const int64_t xr2b = (int64_t)X[1] * 65536 + edgeConst(sS2);
+    const int64_t k1a = s.ys - Y[0], k1b = s.ye - Y[0];
+    const int64_t k1 = (k1a < 0 ? -k1a : k1a) > (k1b < 0 ? -k1b : k1b)
+                     ? (k1a < 0 ? -k1a : k1a) : (k1b < 0 ? -k1b : k1b);
+    const int64_t k2a = s.ys - Y[1], k2b = s.ye - Y[1];
+    const int64_t k2 = (k2a < 0 ? -k2a : k2a) > (k2b < 0 ? -k2b : k2b)
+                     ? (k2a < 0 ? -k2a : k2a) : (k2b < 0 ? -k2b : k2b);
+    const int64_t ELIM = 0x7FFF0000ll;
+    const int64_t aL  = sL  < 0 ? -(int64_t)sL  : (int64_t)sL;
+    const int64_t aS1 = sS1 < 0 ? -(int64_t)sS1 : (int64_t)sS1;
+    const int64_t aS2 = sS2 < 0 ? -(int64_t)sS2 : (int64_t)sS2;
+    const int64_t bL  = x0b  < 0 ? -x0b  : x0b;
+    const int64_t bS1 = xr1b < 0 ? -xr1b : xr1b;
+    const int64_t bS2 = xr2b < 0 ? -xr2b : xr2b;
+    s.fastE = (bL + aL * k1 <= ELIM) && (bS1 + aS1 * k1 <= ELIM)
+           && (bS2 + aS2 * k2 <= ELIM);
+    s.bxL  = x0b  + k1a * sL;
+    s.bxS1 = xr1b + k1a * sS1;
+    s.bxS2 = xr2b + k2a * sS2;
 
     if (g_triPlane.ok) {          // 户外：直接使用视图空间解析平面，整数行列式仅用于退化判定
         const int64_t det0 = (int64_t)(X[1] - X[0]) * (Y[2] - Y[0])
@@ -1406,9 +1527,10 @@ static __attribute__((noinline)) uint32_t flatPixels(uint16_t* __restrict zp, ui
 }
 
 static __attribute__((noinline)) void rasterFlat(int X[3], int Y[3], int32_t Q[3],
+                                                        int32_t FX[3], int32_t FY[3],
                                                         uint16_t col, uint8_t a) {
     Span s;
-    if (!spanSetup(X, Y, Q, s)) return;
+    if (!spanSetup(X, Y, Q, FX, FY, s)) return;
     const int32_t A4 = s.A4, B4 = s.B4;
     const bool fOn = g_fogOn && !g_noFogMesh;
     const bool occRec = s_occAct && (a >= 255);   // 半透明不写 z, 不参与记账
@@ -1427,51 +1549,33 @@ static __attribute__((noinline)) void rasterFlat(int X[3], int Y[3], int32_t Q[3
     const bool midPass = midBase && g_litOutdoor && a >= 255;
     const bool midOld  = midBase && !midPass;
 
-    // 深度行首与扫描线端点按 y 增量步进（纯加法，精确；推导见 edgeConst）。
-    // 32 位快路径条件与 64 位通用路径见 rasterGouraud 中的对应说明。
+    // 深度行首与扫描线端点按 y 增量步进（纯加法，精确）。
+    // spanSetup 已把三条边的起点统一到 y=ys 行中心，循环内每行只加斜率。
     const int32_t sL = s.slopeL, sS1 = s.slopeS1, sS2 = s.slopeS2;
-    const int64_t x0b  = (int64_t)s.X0 * 65536 + edgeConst(sL);
-    const int64_t xr1b = (int64_t)s.X0 * 65536 + edgeConst(sS1);
-    const int64_t xr2b = (int64_t)s.X1 * 65536 + edgeConst(sS2);
-    const int64_t k1a = s.ys - s.Y0, k1b = s.ye - s.Y0;
-    const int64_t k1 = (k1a < 0 ? -k1a : k1a) > (k1b < 0 ? -k1b : k1b)
-                     ? (k1a < 0 ? -k1a : k1a) : (k1b < 0 ? -k1b : k1b);
-    const int64_t k2a = s.ys - s.Y1, k2b = s.ye - s.Y1;
-    const int64_t k2 = (k2a < 0 ? -k2a : k2a) > (k2b < 0 ? -k2b : k2b)
-                     ? (k2a < 0 ? -k2a : k2a) : (k2b < 0 ? -k2b : k2b);
-    const int64_t ELIM = 0x7FFF0000ll;
-    const int64_t aL  = sL  < 0 ? -(int64_t)sL  : (int64_t)sL;
-    const int64_t aS1 = sS1 < 0 ? -(int64_t)sS1 : (int64_t)sS1;
-    const int64_t aS2 = sS2 < 0 ? -(int64_t)sS2 : (int64_t)sS2;
-    const int64_t bL  = x0b  < 0 ? -x0b  : x0b;
-    const int64_t bS1 = xr1b < 0 ? -xr1b : xr1b;
-    const int64_t bS2 = xr2b < 0 ? -xr2b : xr2b;
-    const bool fastE = (bL + aL * k1 <= ELIM) && (bS1 + aS1 * k1 <= ELIM)
-                    && (bS2 + aS2 * k2 <= ELIM);
-    int32_t xl32  = (int32_t)(x0b  + k1a * sL);
-    int32_t xr132 = (int32_t)(xr1b + k1a * sS1);
-    int32_t xr232 = (int32_t)(xr2b + k2a * sS2);
+    const int64_t bxL = s.bxL, bxS1 = s.bxS1, bxS2 = s.bxS2;
+    const bool fastE = s.fastE;
+    int32_t xl32 = 0, xr132 = 0, xr232 = 0;
+    if (fastE) {
+        xl32  = (int32_t)bxL;
+        xr132 = (int32_t)bxS1;
+        xr232 = (int32_t)bxS2;
+    }
     int64_t rowQ = s.C4 + (int64_t)B4 * s.ys;
 
     for (int y = s.ys; y <= s.ye; y++) {
         int32_t xlc, xrc;
         if (fastE) {
             int32_t a = xl32;
-            int32_t b = (y < s.Y1) ? xr132 : xr232;
+            int32_t b = (y < s.splitY) ? xr132 : xr232;
             if (a > b) { const int32_t t = a; a = b; b = t; }
             xlc = a < -R3_XCLAMP ? -R3_XCLAMP : (a > R3_XCLAMP ? R3_XCLAMP : a);
             xrc = b < -R3_XCLAMP ? -R3_XCLAMP : (b > R3_XCLAMP ? R3_XCLAMP : b);
             xl32 += sL; xr132 += sS1; xr232 += sS2;
         } else {
-            const int dy = y - s.Y0;
-            int64_t xlw = (int64_t)s.X0 * 65536 + idiv64((int64_t)(2 * dy + 1) * s.slopeL, 2);
-            int64_t xrw;
-            if (y < s.Y1)
-                xrw = (int64_t)s.X0 * 65536 + idiv64((int64_t)(2 * dy + 1) * s.slopeS1, 2);
-            else {
-                const int dy1 = y - s.Y1;
-                xrw = (int64_t)s.X1 * 65536 + idiv64((int64_t)(2 * dy1 + 1) * s.slopeS2, 2);
-            }
+            const int yy = y - s.ys;
+            int64_t xlw = bxL + (int64_t)yy * sL;
+            int64_t xrw = (y < s.splitY) ? (bxS1 + (int64_t)yy * sS1)
+                                         : (bxS2 + (int64_t)yy * sS2);
             if (xlw > xrw) { const int64_t t = xlw; xlw = xrw; xrw = t; }
             xlc = (int32_t)(xlw < -R3_XCLAMP ? -R3_XCLAMP : (xlw > R3_XCLAMP ? R3_XCLAMP : xlw));
             xrc = (int32_t)(xrw < -R3_XCLAMP ? -R3_XCLAMP : (xrw > R3_XCLAMP ? R3_XCLAMP : xrw));
@@ -1724,22 +1828,11 @@ static __attribute__((noinline)) bool gouraudFaceFast(
         bool fOn, bool occRec, uint16_t id, uint8_t a, uint16_t* midBase) {
     if (occRec) return false;   // 遮挡记账走通用路径，热循环中不再保留调用点
     const int ys = sr.ys, ye = sr.ye;
-    const int X0 = sr.X0, X1 = sr.X1, Y0 = sr.Y0, Y1 = sr.Y1;
+    const int splitY = sr.splitY;
     const int32_t sL = sr.slopeL, sS1 = sr.slopeS1, sS2 = sr.slopeS2;
     const int32_t A4 = sr.A4, B4 = sr.B4;
     const int64_t C4 = sr.C4;
-
-    const int64_t x0b  = (int64_t)X0 * 65536 + edgeConst(sL);
-    const int64_t xr1b = (int64_t)X0 * 65536 + edgeConst(sS1);
-    const int64_t xr2b = (int64_t)X1 * 65536 + edgeConst(sS2);
-    const int64_t k1a = ys - Y0, k1b = ye - Y0;
-    const int64_t k1 = max64(abs64(k1a), abs64(k1b));
-    const int64_t k2a = ys - Y1, k2b = ye - Y1;
-    const int64_t k2 = max64(abs64(k2a), abs64(k2b));
-    const int64_t ELIM = 0x7FFF0000ll;
-    if (abs64(x0b)  + abs64((int64_t)sL)  * k1 > ELIM) return false;
-    if (abs64(xr1b) + abs64((int64_t)sS1) * k1 > ELIM) return false;
-    if (abs64(xr2b) + abs64((int64_t)sS2) * k2 > ELIM) return false;
+    if (!sr.fastE) return false;
 
     // 面级 32 位范围检查：y ∈ [ys, ye]，循环末还会再执行一次 +=，故按 ye+1 界定。
     const int64_t maxY = (int64_t)ye + 1;
@@ -1756,9 +1849,9 @@ static __attribute__((noinline)) bool gouraudFaceFast(
     if (abs64(cC2) + abs64((int64_t)cB2) * maxY + (int64_t)160 * abs64((int64_t)cA2) > LCOL) return false;
     if (fOn && !g_fogMono) return false;
 
-    int32_t xl32  = (int32_t)(x0b  + k1a * sL);
-    int32_t xr132 = (int32_t)(xr1b + k1a * sS1);
-    int32_t xr232 = (int32_t)(xr2b + k2a * sS2);
+    int32_t xl32  = (int32_t)sr.bxL;
+    int32_t xr132 = (int32_t)sr.bxS1;
+    int32_t xr232 = (int32_t)sr.bxS2;
     int32_t rowQ  = (int32_t)(C4  + (int64_t)B4  * ys);
     int32_t rowC0 = (int32_t)(cC0 + (int64_t)cB0 * ys);
     int32_t rowC1 = (int32_t)(cC1 + (int64_t)cB1 * ys);
@@ -1781,7 +1874,7 @@ static __attribute__((noinline)) bool gouraudFaceFast(
 
     for (int y = ys; y <= ye; y++) {
         int32_t ea = xl32;
-        int32_t eb = (y < Y1) ? xr132 : xr232;
+        int32_t eb = (y < splitY) ? xr132 : xr232;
         if (ea > eb) { const int32_t t = ea; ea = eb; eb = t; }
         const int32_t xlc = ea < -R3_XCLAMP ? -R3_XCLAMP : (ea > R3_XCLAMP ? R3_XCLAMP : ea);
         const int32_t xrc = eb < -R3_XCLAMP ? -R3_XCLAMP : (eb > R3_XCLAMP ? R3_XCLAMP : eb);
@@ -2001,27 +2094,27 @@ static R3_AI inline uint32_t perspPixels(
 }
 
 static R3_HOT __attribute__((noinline)) void rasterGouraudPersp(
-        int X[3], int Y[3], int32_t Q[3],
+        int X[3], int Y[3], int32_t Q[3], int32_t FX[3], int32_t FY[3],
         const VCol& c0, const VCol& c1, const VCol& c2, uint8_t a) {
 #if R3_PROF
     uint32_t tp0 = rpCyc();
 #endif
-    // 顶点按 Y 升序重排时须同时重排颜色，否则颜色会对应到错误的顶点。
+    // 户外按真实亚像素 y 升序重排，颜色/坐标/亚像素数组须随同一置换重排。
     VCol cc[3] = { c0, c1, c2 };
     for (int i = 0; i < 2; i++) {
         for (int j = 0; j < 2 - i; j++) {
-            if (Y[j] > Y[j + 1]) {
+            if (FY[j] > FY[j + 1]) {
                 int t = X[j]; X[j] = X[j + 1]; X[j + 1] = t;
                 t = Y[j]; Y[j] = Y[j + 1]; Y[j + 1] = t;
                 int32_t tq = Q[j]; Q[j] = Q[j + 1]; Q[j + 1] = tq;
+                t = FX[j]; FX[j] = FX[j + 1]; FX[j + 1] = t;
+                t = FY[j]; FY[j] = FY[j + 1]; FY[j + 1] = t;
                 VCol tc = cc[j]; cc[j] = cc[j + 1]; cc[j + 1] = tc;
-                // 顶点小数 y 须随同一置换重排，否则 spanSetup 会读到错位的 frac 值。
-                float tf = s_triFy[j]; s_triFy[j] = s_triFy[j + 1]; s_triFy[j + 1] = tf;
             }
         }
     }
     Span s;
-    if (!spanSetup(X, Y, Q, s)) {
+    if (!spanSetup(X, Y, Q, FX, FY, s)) {
 #if R3_PROF
         RP_ADD(RP_SPAN, tp0);
 #endif
@@ -2064,27 +2157,14 @@ static R3_HOT __attribute__((noinline)) void rasterGouraudPersp(
     const int fogZeroQ = g_fogZeroQ, fogFullQ = g_fogFullQ;
 
     const int32_t sL = s.slopeL, sS1 = s.slopeS1, sS2 = s.slopeS2;
-    const int64_t x0b  = (int64_t)s.X0 * 65536 + edgeConst(sL);
-    const int64_t xr1b = (int64_t)s.X0 * 65536 + edgeConst(sS1);
-    const int64_t xr2b = (int64_t)s.X1 * 65536 + edgeConst(sS2);
-    const int64_t k1a = s.ys - s.Y0, k1b = s.ye - s.Y0;
-    const int64_t k1 = (k1a < 0 ? -k1a : k1a) > (k1b < 0 ? -k1b : k1b)
-                     ? (k1a < 0 ? -k1a : k1a) : (k1b < 0 ? -k1b : k1b);
-    const int64_t k2a = s.ys - s.Y1, k2b = s.ye - s.Y1;
-    const int64_t k2 = (k2a < 0 ? -k2a : k2a) > (k2b < 0 ? -k2b : k2b)
-                     ? (k2a < 0 ? -k2a : k2a) : (k2b < 0 ? -k2b : k2b);
-    const int64_t ELIM = 0x7FFF0000ll;
-    const int64_t aL  = sL  < 0 ? -(int64_t)sL  : (int64_t)sL;
-    const int64_t aS1 = sS1 < 0 ? -(int64_t)sS1 : (int64_t)sS1;
-    const int64_t aS2 = sS2 < 0 ? -(int64_t)sS2 : (int64_t)sS2;
-    const int64_t bL  = x0b  < 0 ? -x0b  : x0b;
-    const int64_t bS1 = xr1b < 0 ? -xr1b : xr1b;
-    const int64_t bS2 = xr2b < 0 ? -xr2b : xr2b;
-    const bool fastE = (bL + aL * k1 <= ELIM) && (bS1 + aS1 * k1 <= ELIM)
-                    && (bS2 + aS2 * k2 <= ELIM);
-    int32_t xl32  = (int32_t)(x0b  + k1a * sL);
-    int32_t xr132 = (int32_t)(xr1b + k1a * sS1);
-    int32_t xr232 = (int32_t)(xr2b + k2a * sS2);
+    const int64_t bxL = s.bxL, bxS1 = s.bxS1, bxS2 = s.bxS2;
+    const bool fastE = s.fastE;
+    int32_t xl32 = 0, xr132 = 0, xr232 = 0;
+    if (fastE) {
+        xl32  = (int32_t)bxL;
+        xr132 = (int32_t)bxS1;
+        xr232 = (int32_t)bxS2;
+    }
 
     int64_t rowQ  = s.C4 + (int64_t)B4 * s.ys;
     int64_t rowM0 = cp[0].C + (int64_t)cp[0].B * s.ys;
@@ -2116,21 +2196,16 @@ static R3_HOT __attribute__((noinline)) void rasterGouraudPersp(
             int32_t xlc, xrc;
             if (fastE) {
                 int32_t a = xl32;
-                int32_t b = (y < s.Y1) ? xr132 : xr232;
+                int32_t b = (y < s.splitY) ? xr132 : xr232;
                 if (a > b) { const int32_t t = a; a = b; b = t; }
                 xlc = a < -R3_XCLAMP ? -R3_XCLAMP : (a > R3_XCLAMP ? R3_XCLAMP : a);
                 xrc = b < -R3_XCLAMP ? -R3_XCLAMP : (b > R3_XCLAMP ? R3_XCLAMP : b);
                 xl32 += sL; xr132 += sS1; xr232 += sS2;
             } else {
-                const int dy = y - s.Y0;
-                int64_t xlw = (int64_t)s.X0 * 65536 + idiv64((int64_t)(2 * dy + 1) * s.slopeL, 2);
-                int64_t xrw;
-                if (y < s.Y1)
-                    xrw = (int64_t)s.X0 * 65536 + idiv64((int64_t)(2 * dy + 1) * s.slopeS1, 2);
-                else {
-                    const int dy1 = y - s.Y1;
-                    xrw = (int64_t)s.X1 * 65536 + idiv64((int64_t)(2 * dy1 + 1) * s.slopeS2, 2);
-                }
+                const int yy = y - s.ys;
+                int64_t xlw = bxL + (int64_t)yy * sL;
+                int64_t xrw = (y < s.splitY) ? (bxS1 + (int64_t)yy * sS1)
+                                             : (bxS2 + (int64_t)yy * sS2);
                 if (xlw > xrw) { const int64_t t = xlw; xlw = xrw; xrw = t; }
                 xlc = (int32_t)(xlw < -R3_XCLAMP ? -R3_XCLAMP : (xlw > R3_XCLAMP ? R3_XCLAMP : xlw));
                 xrc = (int32_t)(xrw < -R3_XCLAMP ? -R3_XCLAMP : (xrw > R3_XCLAMP ? R3_XCLAMP : xrw));
@@ -2220,21 +2295,16 @@ static R3_HOT __attribute__((noinline)) void rasterGouraudPersp(
         int32_t xlc, xrc;
         if (fastE) {
             int32_t a = xl32;
-            int32_t b = (y < s.Y1) ? xr132 : xr232;
+            int32_t b = (y < s.splitY) ? xr132 : xr232;
             if (a > b) { const int32_t t = a; a = b; b = t; }
             xlc = a < -R3_XCLAMP ? -R3_XCLAMP : (a > R3_XCLAMP ? R3_XCLAMP : a);
             xrc = b < -R3_XCLAMP ? -R3_XCLAMP : (b > R3_XCLAMP ? R3_XCLAMP : b);
             xl32 += sL; xr132 += sS1; xr232 += sS2;
         } else {
-            const int dy = y - s.Y0;
-            int64_t xlw = (int64_t)s.X0 * 65536 + idiv64((int64_t)(2 * dy + 1) * s.slopeL, 2);
-            int64_t xrw;
-            if (y < s.Y1)
-                xrw = (int64_t)s.X0 * 65536 + idiv64((int64_t)(2 * dy + 1) * s.slopeS1, 2);
-            else {
-                const int dy1 = y - s.Y1;
-                xrw = (int64_t)s.X1 * 65536 + idiv64((int64_t)(2 * dy1 + 1) * s.slopeS2, 2);
-            }
+            const int yy = y - s.ys;
+            int64_t xlw = bxL + (int64_t)yy * sL;
+            int64_t xrw = (y < s.splitY) ? (bxS1 + (int64_t)yy * sS1)
+                                         : (bxS2 + (int64_t)yy * sS2);
             if (xlw > xrw) { const int64_t t = xlw; xlw = xrw; xrw = t; }
             xlc = (int32_t)(xlw < -R3_XCLAMP ? -R3_XCLAMP : (xlw > R3_XCLAMP ? R3_XCLAMP : xlw));
             xrc = (int32_t)(xrw < -R3_XCLAMP ? -R3_XCLAMP : (xrw > R3_XCLAMP ? R3_XCLAMP : xrw));
@@ -2336,11 +2406,16 @@ static R3_HOT __attribute__((noinline)) void rasterGouraudPersp(
 }
 
 static R3_HOT __attribute__((noinline)) void rasterGouraud(int X[3], int Y[3], int32_t Q[3],
+                                                           int32_t FX[3], int32_t FY[3],
                                                            const VCol& c0, const VCol& c1, const VCol& c2,
                                                            uint8_t a) {
-    if (g_litOutdoor && a >= 255) { rasterGouraudPersp(X, Y, Q, c0, c1, c2, a); return; }
+    if (g_litOutdoor) {
+        if (a >= 255) rasterGouraudPersp(X, Y, Q, FX, FY, c0, c1, c2, a);
+        else          rasterFlat(X, Y, Q, FX, FY, packRGB(c0.r, c0.g, c0.b), a);
+        return;
+    }
     Span s;
-    if (!spanSetup(X, Y, Q, s)) return;
+    if (!spanSetup(X, Y, Q, FX, FY, s)) return;
     const int32_t A4 = s.A4, B4 = s.B4;
     const bool fOn = g_fogOn && !g_noFogMesh;
     const bool occRec = s_occAct && (a >= 255);   // 半透明不写 z, 不参与记账
@@ -2550,7 +2625,8 @@ struct VProj {
     float    x, y, z;     // 键：视图空间坐标的原始位
     int16_t  sx, sy;      // project() 的屏幕坐标（已夹在 ±20000 内，可放入 int16）
     int32_t  q;           // R3_DEPTH_K / z，已为整数（光栅化仅使用整数深度）
-    uint32_t gen;         // 件序号（见下），占 4 字节，结构总大小为 24 字节
+    int32_t  fx, fy;      // 户外真实投影坐标（Q12，1/4096 像素，范围 ±20000*4096）
+    uint32_t gen;         // 件序号（见下），结构总大小为 32 字节
 };
 static VProj   s_vc[VC_SETS][VC_WAYS];
 static uint8_t  s_vcNext[VC_SETS];
@@ -2575,12 +2651,15 @@ static R3_AI inline uint32_t vcSet(float x, float y, float z) {
 //
 // 深度在此处截断为整数（0..R3_DEPTH_MAX）：光栅化全程使用整数步进，避免每像素
 // 执行 float→int 转换。
-static R3_HOT inline void project(const CVert& v, int& sx, int& sy, int32_t& q) {
+static R3_HOT inline void project(const CVert& v, int& sx, int& sy, int32_t& q,
+                                  int32_t* fxOut = nullptr, int32_t* fyOut = nullptr) {
     const uint32_t st = vcSet(v.x, v.y, v.z);
     VProj* const w = s_vc[st];
     for (int i = 0; i < VC_WAYS; i++) {
         if (w[i].gen == s_vcGen && w[i].x == v.x && w[i].y == v.y && w[i].z == v.z) {
             sx = w[i].sx; sy = w[i].sy; q = w[i].q;
+            if (fxOut) *fxOut = w[i].fx;
+            if (fyOut) *fyOut = w[i].fy;
 #if R3_PROF
             g_rp[RP_VCHIT]++;
 #endif
@@ -2592,19 +2671,38 @@ static R3_HOT inline void project(const CVert& v, int& sx, int& sy, int32_t& q) 
 #endif
 
     const float iz = g_litOutdoor ? fastRcp(v.z) : 1.0f / v.z;
-    // 使用 (int) 截断而非四舍五入；半像素偏差会导致整幅画面偏移
-    int px = (int)(g_cx + v.x * g_focal * iz);
-    int py = (int)(g_cy - v.y * g_focal * iz);
     const int LIM = 20000;
+    int px, py;
+    int32_t fx = 0, fy = 0;
+    if (g_litOutdoor) {
+        // 户外保留真实投影坐标 Q12，避免整数截断后边线外推产生溢出；
+        // 整数坐标仍按 (int) 截断，与室内逐位一致。
+        const float fxf = g_cx + v.x * g_focal * iz;
+        const float fyf = g_cy - v.y * g_focal * iz;
+        const float limf = (float)LIM;
+        if (fxf <= -limf) { px = -LIM; fx = -(LIM << R3_SUB_SHIFT); }
+        else if (fxf >= limf) { px = LIM; fx = (LIM << R3_SUB_SHIFT); }
+        else { px = (int)fxf; fx = (int32_t)(fxf * (float)R3_SUB_ONE); }
+        if (fyf <= -limf) { py = -LIM; fy = -(LIM << R3_SUB_SHIFT); }
+        else if (fyf >= limf) { py = LIM; fy = (LIM << R3_SUB_SHIFT); }
+        else { py = (int)fyf; fy = (int32_t)(fyf * (float)R3_SUB_ONE); }
+    } else {
+        // 使用 (int) 截断而非四舍五入；半像素偏差会导致整幅画面偏移
+        px = (int)(g_cx + v.x * g_focal * iz);
+        py = (int)(g_cy - v.y * g_focal * iz);
+    }
     sx = px < -LIM ? -LIM : (px > LIM ? LIM : px);
     sy = py < -LIM ? -LIM : (py > LIM ? LIM : py);
     int qi = (int)(R3_DEPTH_K * iz) + g_projQBias;
     q = qi < 0 ? 0 : (qi > R3_DEPTH_MAX ? R3_DEPTH_MAX : qi);
+    if (fxOut) *fxOut = fx;
+    if (fyOut) *fyOut = fy;
 
     VProj& e = w[s_vcNext[st] & (VC_WAYS - 1)];
     s_vcNext[st]++;
     e.x = v.x; e.y = v.y; e.z = v.z;
     e.sx = (int16_t)sx; e.sy = (int16_t)sy; e.q = q;
+    e.fx = fx; e.fy = fy;
     e.gen = s_vcGen;
 }
 
@@ -2612,34 +2710,39 @@ static R3_HOT inline void project(const CVert& v, int& sx, int& sy, int32_t& q) 
 static R3_HOT inline void emitTri(const CVert& a, const CVert& b, const CVert& c,
                            uint16_t col, uint8_t alpha) {
     int X[3], Y[3];
-    int32_t Q[3];
-    project(a, X[0], Y[0], Q[0]);
-    project(b, X[1], Y[1], Q[1]);
-    project(c, X[2], Y[2], Q[2]);
+    int32_t Q[3], FX[3], FY[3];
+    project(a, X[0], Y[0], Q[0], &FX[0], &FY[0]);
+    project(b, X[1], Y[1], Q[1], &FX[1], &FY[1]);
+    project(c, X[2], Y[2], Q[2], &FX[2], &FY[2]);
 
     // 包围盒剔除（开销最低的判定）
     int minx = min3i(X[0], X[1], X[2]), maxx = max3i(X[0], X[1], X[2]);
     int miny = min3i(Y[0], Y[1], Y[2]), maxy = max3i(Y[0], Y[1], Y[2]);
     if (maxx < 0 || minx > SCR_W - 1 || maxy < 0 || miny > SCR_H - 1) return;
-    if ((X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]) == 0) return;
+    if (g_litOutdoor) {
+        const int64_t detS = ((int64_t)FX[1] - FX[0]) * ((int64_t)FY[2] - FY[0])
+                           - ((int64_t)FX[2] - FX[0]) * ((int64_t)FY[1] - FY[0]);
+        if (detS == 0) return;
+    } else if ((X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]) == 0) {
+        return;
+    }
 
     g_statTri++;
     makeDepthPlane(a, b, c);
-    setTriFracY(a, b, c);
-    rasterFlat(X, Y, Q, col, alpha);
+    rasterFlat(X, Y, Q, FX, FY, col, alpha);
 }
 
 static R3_HOT inline void emitTriG(const CVert& a, const CVert& b, const CVert& c,
                             const VCol& c0, const VCol& c1, const VCol& c2,
                             uint8_t alpha) {
     int X[3], Y[3];
-    int32_t Q[3];
+    int32_t Q[3], FX[3], FY[3];
 #if R3_PROF
     uint32_t t0 = rpCyc();
 #endif
-    project(a, X[0], Y[0], Q[0]);
-    project(b, X[1], Y[1], Q[1]);
-    project(c, X[2], Y[2], Q[2]);
+    project(a, X[0], Y[0], Q[0], &FX[0], &FY[0]);
+    project(b, X[1], Y[1], Q[1], &FX[1], &FY[1]);
+    project(c, X[2], Y[2], Q[2], &FX[2], &FY[2]);
 #if R3_PROF
     RP_ADD(RP_PROJ, t0);
 #endif
@@ -2647,21 +2750,26 @@ static R3_HOT inline void emitTriG(const CVert& a, const CVert& b, const CVert& 
     int minx = min3i(X[0], X[1], X[2]), maxx = max3i(X[0], X[1], X[2]);
     int miny = min3i(Y[0], Y[1], Y[2]), maxy = max3i(Y[0], Y[1], Y[2]);
     if (maxx < 0 || minx > SCR_W - 1 || maxy < 0 || miny > SCR_H - 1) return;
-    if ((X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]) == 0) return;
+    if (g_litOutdoor) {
+        const int64_t detS = ((int64_t)FX[1] - FX[0]) * ((int64_t)FY[2] - FY[0])
+                           - ((int64_t)FX[2] - FX[0]) * ((int64_t)FY[1] - FY[0]);
+        if (detS == 0) return;
+    } else if ((X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]) == 0) {
+        return;
+    }
 
     g_statTri++;
 #if R3_PROF
     t0 = rpCyc();
 #endif
     makeDepthPlane(a, b, c);
-    setTriFracY(a, b, c);
 #if R3_PROF
     RP_ADD(RP_PLANE, t0);
     t0 = rpCyc();
 #endif
     // 未实现"半透明 + Gouraud"组合：玻璃为整片单色，插值没有可见收益。
-    if (alpha >= 255) rasterGouraud(X, Y, Q, c0, c1, c2, 255);
-    else              rasterFlat(X, Y, Q, packRGB(c0.r, c0.g, c0.b), alpha);
+    if (alpha >= 255) rasterGouraud(X, Y, Q, FX, FY, c0, c1, c2, 255);
+    else              rasterFlat(X, Y, Q, FX, FY, packRGB(c0.r, c0.g, c0.b), alpha);
 #if R3_PROF
     RP_ADD(RP_RAST, t0);
 #endif
